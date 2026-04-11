@@ -1,333 +1,197 @@
-# Accounting Flows & Zoho Books Integration
+# Accounting Flows and Zoho Books Integration
 
-## Integration Architecture
+Zoho Inventory and Zoho Books share the **same organization, same database**. They are two interfaces over one ship. Every inventory transaction posts a journal entry into the same Books ledger — there's no ETL, no sync lag, no reconciliation.
 
-Zoho Inventory and Zoho Books share the same organization (same `organization_id`). They are two interfaces into one database.
+## What syncs
 
-### What Syncs Bidirectionally
+| Data | Inventory → Books | Books → Inventory |
+|------|-------------------|-------------------|
+| Items (inventory-tracked only) | ✓ | ✓ |
+| Contacts | ✓ | ✓ |
+| Sales Orders | ✓ | ✓ |
+| Invoices | ✓ | ✓ |
+| Customer Payments | ✓ | ✓ |
+| Credit Notes | ✓ | ✓ |
+| Purchase Orders | ✓ | ✓ |
+| Bills | ✓ | ✓ |
+| Vendor Payments | ✓ | ✓ (read-only in Inventory) |
+| Taxes, Currencies, Users, Chart of Accounts | ✓ | ✓ |
 
-| Data Type | Inventory → Books | Books → Inventory |
-|-----------|-------------------|-------------------|
-| Items (inventory-tracked) | Yes | Yes |
-| Contacts | Yes | Yes |
-| Sales Orders | Yes | Yes |
-| Purchase Orders | Yes | Yes |
-| Invoices | Yes | Yes |
-| Bills | Yes | Yes |
-| Payments | Yes | Yes |
-| Settings/Preferences | Yes | Yes |
+Only items with **inventory tracking enabled** sync to Inventory. Non-tracked (services, `item_type: sales`) items live only in Books.
 
-**Note:** Only items with inventory tracking enabled in Zoho Books sync to Zoho Inventory. Non-inventory items (services, non-tracked) remain in Books only.
+## What's exclusive to each side
 
-### Modules Available Only in Zoho Books
-
-- Recurring Invoices / Recurring Bills
-- Chart of Accounts management
-- Bank Reconciliation
-- Credit Notes / Vendor Credits (creation)
-- Customer Portal
-- Timesheets
-- Manual Journal Entries
-- Advanced Reports (P&L, Balance Sheet, Cash Flow)
-- GSTR-1/GSTR-3B preparation
-
-### Modules Available Only in Zoho Inventory
-
-- Multi-warehouse management
-- Packages & Shipments
+### Inventory-only
+- Multi-warehouse / multi-location
+- Packages and Shipment Orders
 - Transfer Orders
-- Composite Items (assembly)
-- Serial/Batch Tracking (advanced)
-- Multi-channel selling (Shopify, Amazon, etc.)
-- Picklists & Bin Locations
+- Composite Items (bundles, kits, assemblies)
+- Serial and batch tracking
+- Multi-channel integrations (Shopify, Amazon, eBay, etc.)
+- Picklists and bin locations
 - Barcode scanning
 
-## Account Mapping
+### Books-only
+- Recurring Invoices / Recurring Bills
+- Chart of Accounts CRUD (use Books API v3)
+- Bank Reconciliation
+- Manual Journal Entries
+- Customer / Vendor Portal
+- Timesheets and Projects
+- P&L, Balance Sheet, Cash Flow (Advanced Reports)
+- GSTR-1 / GSTR-3B preparation (India)
+- e-Invoicing IRN submission (India)
 
-Every inventory item in Zoho has three account associations:
+## The three item accounts
 
-| Account Type | Default Account | Purpose |
-|-------------|----------------|---------|
-| Sales Account | Sales | Revenue when item is sold |
-| Purchase Account | Cost of Goods Sold | COGS when item is sold |
-| Inventory Asset Account | Inventory Asset | Balance sheet asset value |
+Every inventory item has three GL account associations:
 
-### Creating Custom Accounts
+| Field | Default account | Type | Used when |
+|-------|----------------|------|-----------|
+| `account_id` (sales account) | Sales | Income | Invoice is raised → `Cr Sales` |
+| `purchase_account_id` | Cost of Goods Sold | Expense | Invoice is raised → `Dr COGS` (for tracked items) |
+| `inventory_account_id` | Inventory Asset | Current Asset | Bill is posted → `Dr Inventory Asset`; Invoice → `Cr Inventory Asset` |
 
-1. Go to Zoho Books → Accountant → Chart of Accounts → New Account
-2. Select appropriate account type
-3. Return to Zoho Inventory → Items → Edit Item → Associate the new account
+You can create additional accounts in Books' Chart of Accounts and associate them on the Item. Common overrides:
+- Separate Sales accounts per brand / product line
+- Separate COGS accounts per brand / product line
+- Separate Inventory Asset accounts per location (rare; most orgs use one asset account and rely on location reporting)
 
-### Common Custom Accounts
+## Journal entry patterns
 
-| Account Name | Type | Use Case |
-|-------------|------|----------|
-| Razorpay Clearing | Payment Clearing | Shopify payment settlement |
-| Amazon Clearing | Payment Clearing | Amazon payment settlement |
-| Amazon Seller Fees | Expense | Amazon fee deductions |
-| Shiprocket Charges | Expense | Shipping costs |
-| International Freight Charges | Expense | Import/export shipping |
-| Inventory Write-off | Expense | Damaged/lost goods |
-| Inventory Adjustment | Expense/Income | Stock corrections |
-
-## Journal Entry Patterns
-
-### Sales Transaction (Intra-State, via Razorpay)
-
-When SO Cycle creates invoice + records payment:
+### Pattern 1 — Sale (intra-state, prepaid via Razorpay)
 
 ```
-Dr. Razorpay Clearing         ₹11,800
-    Cr. Sales Revenue          ₹10,000
-    Cr. CGST Output            ₹900
-    Cr. SGST Output            ₹900
+Dr  Razorpay Clearing        ₹1,180
+    Cr  Sales                 ₹1,000
+    Cr  CGST Output 9%        ₹90
+    Cr  SGST Output 9%        ₹90
 
-Dr. Cost of Goods Sold         ₹6,000
-    Cr. Inventory Asset         ₹6,000
+Dr  COGS                      ₹600
+    Cr  Inventory Asset       ₹600
 ```
 
-### Sales Transaction (Inter-State)
+Four lines from the Invoice header (AR → revenue + taxes), two more from the inventory tracking (COGS → asset decrease).
+
+### Pattern 2 — Purchase (inter-state, credit)
 
 ```
-Dr. Amazon Clearing           ₹11,800
-    Cr. Sales Revenue          ₹10,000
-    Cr. IGST Output            ₹1,800
-
-Dr. Cost of Goods Sold         ₹6,000
-    Cr. Inventory Asset         ₹6,000
+Dr  Inventory Asset           ₹5,000
+Dr  IGST Input 18%            ₹900
+    Cr  Accounts Payable       ₹5,900
 ```
 
-### Purchase Transaction (Intra-State, on Credit)
+The inventory sits on the balance sheet until sold. IGST Input offsets future output tax liability in GSTR-3B.
 
-When PO is received and bill is created:
-
-```
-Dr. Inventory Asset            ₹5,000
-Dr. CGST Input                 ₹450
-Dr. SGST Input                 ₹450
-    Cr. Accounts Payable        ₹5,900
-```
-
-### Purchase Transaction (Inter-State)
+### Pattern 3 — Inventory Adjustment (decrease, damaged goods)
 
 ```
-Dr. Inventory Asset            ₹5,000
-Dr. IGST Input                 ₹900
-    Cr. Accounts Payable        ₹5,900
+Dr  Inventory Write-off       ₹500       (P&L — expense)
+    Cr  Inventory Asset       ₹500
 ```
 
-### Import Purchase (with Customs)
+Contra account (`adjustment_account_id`) determines which P&L line takes the hit. Common choices: `Inventory Shrinkage`, `Inventory Write-off`, `Damaged Goods`.
+
+### Pattern 4 — Inventory Adjustment (value revaluation)
 
 ```
-Dr. Inventory Asset            ₹[CIF + BCD + SWS]
-Dr. IGST Input                 ₹[IGST on import]
-    Cr. Customs Duty Payable    ₹[BCD + SWS + IGST]
-    Cr. Vendor Payable          ₹[CIF Value in INR]
+Dr  Inventory Asset           ₹200       (mark up)
+    Cr  Inventory Revaluation  ₹200
+
+or
+
+Dr  Inventory Revaluation     ₹200       (mark down)
+    Cr  Inventory Asset        ₹200
 ```
 
-### Reverse Charge Mechanism (RCM) Purchase
+Same quantity, different value. No COGS impact.
+
+### Pattern 5 — Transfer Order
 
 ```
-Dr. Purchase/Expense           ₹[Taxable Value]
-Dr. CGST RCM Input             ₹[CGST]
-Dr. SGST RCM Input             ₹[SGST]
-    Cr. Vendor/Bank             ₹[Taxable Value]
-    Cr. CGST RCM Liability      ₹[CGST]
-    Cr. SGST RCM Liability      ₹[SGST]
+(no journal entry)
 ```
 
-RCM liability MUST be paid via Electronic Cash Ledger. ITC claimable in same period.
+Stock decreases at source Location and increases at destination Location. Both sit on the same `Inventory Asset` account, so there's no net change — no P&L, no balance-sheet re-class.
 
-### Inventory Adjustment (Stock Increase)
-
-```
-Dr. Inventory Asset             ₹500
-    Cr. Inventory Adjustment A/c ₹500
-```
-
-### Inventory Adjustment (Stock Decrease — Damage/Theft)
+If your setup uses **per-location Inventory Asset accounts** (unusual but supported), the transfer posts a re-class:
 
 ```
-Dr. Inventory Write-off A/c     ₹500
-    Cr. Inventory Asset          ₹500
+Dr  Inventory Asset – Warehouse B    ₹5,000
+    Cr  Inventory Asset – Warehouse A  ₹5,000
 ```
 
-### Transfer Order (Between Warehouses)
-
-**No journal entry.** Internal movement only:
-- Source warehouse stock decreases
-- Destination warehouse stock increases
-- Total Inventory Asset account balance unchanged
-
-### Composite Item Assembly
-
-When bundling component items into a composite:
+### Pattern 6 — Composite item Assembly (`POST /bundles`)
 
 ```
-Dr. Finished Goods Inventory    ₹[Sum of component costs]
-    Cr. Raw Materials Inventory  ₹[Sum of component costs]
+Dr  Inventory Asset – Composite       ₹500
+    Cr  Inventory Asset – Component A  ₹300
+    Cr  Inventory Asset – Component B  ₹200
 ```
 
-(Both debit and credit hit Inventory Asset; just reclassified.)
+Components consumed become composite stock. No P&L impact — just a balance-sheet reclassification from one asset sub-ledger (component items) to another (composite items).
 
-### Sales Return
-
-```
-Dr. Sales Returns / Revenue     ₹[Return value]
-Dr. CGST Output (reversed)      ₹[CGST]
-Dr. SGST Output (reversed)      ₹[SGST]
-    Cr. Customer / Refund A/c    ₹[Total refund]
-
-Dr. Inventory Asset              ₹[Cost of returned goods]
-    Cr. Cost of Goods Sold        ₹[Cost of returned goods]
-```
-
-### Payment Gateway Settlement
-
-When Razorpay/Amazon deposits hit the bank:
+### Pattern 7 — Import purchase (India, with customs duty)
 
 ```
-Dr. Bank Account                ₹[Net deposit]
-    Cr. Razorpay Clearing        ₹[Net deposit]
+Dr  Inventory Asset           CIF + BCD + SWS
+Dr  IGST Input                IGST (on assessable value = CIF + BCD + SWS)
+    Cr  Customs Duty Payable   BCD + SWS + IGST
+    Cr  Vendor Payable          CIF
 ```
 
-For Amazon (with fee deduction):
+`CIF` = Cost + Insurance + Freight (vendor invoice value).
+`BCD` = Basic Customs Duty. `SWS` = Social Welfare Surcharge.
+
+Zoho doesn't model this as a single transaction — split it:
+
+1. **Bill from overseas vendor** for CIF value (currency = USD), flag as `overseas` and `is_reverse_charge_applied: false`.
+2. **Separate Bill / Journal Entry** for customs duty paid to the broker / customs authority, with line items for BCD, SWS, and IGST Input, and the Inventory Asset picking up the landed-cost uplift.
+3. If using Zoho's "Landed Costs" feature (Books), link the customs duty expense to the original Bill's items so Zoho auto-recalculates the per-item cost.
+
+### Pattern 8 — Reverse charge (India, import of service)
+
 ```
-Step 1 — Record fees:
-Dr. Amazon Seller Fees           ₹[Fees]
-    Cr. Amazon Clearing           ₹[Fees]
+On Bill (service import, ₹10,000):
+    Dr  Professional Fees (or Inventory Asset)  ₹10,000
+        Cr  Accounts Payable                    ₹10,000
 
-Step 2 — Record bank deposit:
-Dr. Bank Account                 ₹[Net payout]
-    Cr. Amazon Clearing           ₹[Net payout]
-
-Result: Amazon Clearing zeros out (Gross - Fees - Net Payout = 0)
+RCM liability booking:
+    Dr  IGST Input                              ₹1,800
+        Cr  IGST Payable (RCM)                  ₹1,800
 ```
 
-## Clearing Account Reconciliation
+Two separate postings in the same transaction. The IGST Input is claimable as ITC in the same GSTR-3B cycle, so net cash impact is zero (assuming eligible ITC). Set `is_reverse_charge_applied: true` on the Bill and populate `reverse_charge_tax_id` per line to trigger this.
 
-### Monthly Process
+## FIFO stock valuation
 
-1. **Pull clearing account balance** from Zoho Books → Reports → Account Transactions
-2. **Compare with pending settlements** from each gateway
-3. **Investigate discrepancies:**
-   - Missing settlement records → check gateway dashboard
-   - Duplicate entries → voided/deleted invoices not reversed
-   - Partial settlements → returns, refunds, chargebacks
-4. **Ensure zero balance** at end of each settlement cycle
+Zoho Inventory uses **FIFO** (First In, First Out) cost-lot tracking. Every Bill creates a "cost lot" at that unit cost; every Invoice consumes lots starting from the oldest. The per-sale COGS is the actual cost of the specific units sold, not an average.
 
-### Red Flags
+**Implications:**
+- If prices are rising, FIFO shows higher profit than weighted-average (older, cheaper stock is charged to COGS first).
+- You can inspect cost lots in the Inventory Valuation report.
+- Returns (`is_returned_to_stock: true` on credit notes, Sales Return Receives) create new cost lots at the original sale-time cost, NOT today's cost.
+- Inventory Adjustments (`adjustment_type: quantity`) create or destroy lots at the unit cost you specify (`adjusted_value ÷ quantity_adjusted`).
 
-| Issue | Likely Cause | Fix |
-|-------|-------------|-----|
-| Clearing balance keeps growing | Settlements not categorized as transfers | Categorize bank deposits as transfers from clearing |
-| Negative clearing balance | Double-counting settlements | Review and void duplicate transfers |
-| Small residual balance | Gateway processing fees | Record as expense against clearing |
-| Large unreconciled amount | Missing invoices or extra settlements | Cross-check gateway vs. Zoho transaction counts |
+Zoho does NOT support LIFO or weighted-average at the item level. If you need weighted-average (sometimes required by regional accounting standards), bake it outside Zoho via a BI tool or export.
 
-## Bank Reconciliation Workflow
+## Write-offs
 
-1. Go to Zoho Books → Banking → select bank account
-2. Import bank statement or use automatic feed
-3. For each transaction:
-   - **Razorpay/Amazon deposits:** Categorize as "Transfer from [Gateway] Clearing"
-   - **Shiprocket/Bigfoot recharges:** Categorize as "Shiprocket Charges" expense (set up bank rule)
-   - **International freight:** Categorize to "International Freight Charges" expense
-   - **Vendor payments:** Match to existing bills
-4. Reconcile: match Zoho balance to bank statement balance
+Writing off an invoice (`POST /invoices/{id}/writeoff`):
 
-### Bank Rules
+```
+Dr  Bad Debts Expense         balance
+    Cr  Accounts Receivable    balance
+```
 
-Set up rules to auto-categorize recurring transactions:
+COGS and Inventory Asset are NOT reversed — the goods were still delivered, the customer just didn't pay. The inventory side of the original sale stands.
 
-| Pattern | Action |
-|---------|--------|
-| Description contains "BIGFOOT RETAIL" | Expense → Shiprocket Charges |
-| Description contains "RAZORPAY" | Transfer from → Razorpay Clearing |
-| Description contains "AMAZON" | Transfer from → Amazon Clearing |
+Cancelling a write-off (`POST /invoices/{id}/writeoff/cancel`) reverses the above.
 
-## Stock Valuation
+## Cross-references
 
-### FIFO Method
-
-Zoho Inventory uses First In, First Out:
-- When items are sold, the cost of the oldest stock is used first
-- COGS = cost of earliest available lot × quantity sold
-- Inventory Asset = remaining lots at their respective costs
-
-### Valuation Reports
-
-- **Inventory Valuation Summary:** Total value of stock on hand at FIFO cost
-- **FIFO Cost Lot Tracking:** Detailed view of each cost lot — purchase date, quantity, unit cost
-- **Inventory Aging:** How long stock has been sitting (useful for perishables, batch-tracked items)
-
-### Impact on Financial Statements
-
-| Statement | Line Item | Source |
-|-----------|-----------|--------|
-| Balance Sheet | Inventory (Current Asset) | Zoho Inventory stock × FIFO cost |
-| Income Statement | Revenue | Invoice totals |
-| Income Statement | Cost of Goods Sold | FIFO cost of items on invoices |
-| Income Statement | Gross Profit | Revenue - COGS |
-
-## Historical Data Migration
-
-### Migration Sequence
-
-1. **Items:** Import all SKUs with opening stock quantities and average cost
-2. **Contacts:** Import customers and vendors (with GSTIN for India)
-3. **Opening balances:** Set item opening stock as of cut-off date
-4. **Historical invoices:** Import with original invoice numbers (critical for GST trail)
-5. **Customer payments:** Import mapped to original invoice numbers, routed to correct clearing accounts
-6. **Historical POs/Bills:** Import for vendor history
-
-### Critical Rules
-
-- **Preserve original invoice numbers** — do NOT let Zoho auto-generate. Select "Use numbers from file" during import
-- **Set strict cut-off date** — everything before = imported, everything after = auto-synced from Shopify/Amazon
-- **Opening stock = cut-off date quantities** — do not import sales history AND opening stock (double-counts)
-- **Route historical payments** to correct clearing accounts for proper bank reconciliation
-- **Mark imported invoices as paid** via separate payment import to avoid open balance issues
-
-## GST Impact in Zoho Inventory
-
-### Transaction-Level GST Fields
-
-| Module | GST Fields Available |
-|--------|---------------------|
-| Sales Orders | `gst_treatment`, `gst_no`, `place_of_supply`, `is_pre_gst` |
-| Invoices | `gst_treatment`, `gst_no`, `place_of_supply`, `is_pre_gst` |
-| Purchase Orders | `gst_treatment`, `gst_no`, `source_of_supply`, `destination_of_supply`, `is_pre_gst`, `is_reverse_charge_applied` |
-| Bills | `gst_treatment`, `gst_no`, `source_of_supply`, `destination_of_supply`, `is_pre_gst`, `is_reverse_charge_applied` |
-| Contacts | `gst_treatment`, `gst_no`, `place_of_supply` (default) |
-
-### Line-Item GST Fields
-
-All transaction line items support:
-- `hsn_or_sac` — HSN code for goods, SAC code for services
-- `tax_id` — Tax rate applied
-- `tax_name`, `tax_percentage`, `tax_type`
-- For PO/Bills: `reverse_charge_tax_id`, `reverse_charge_tax_name`, `reverse_charge_tax_percentage`, `reverse_charge_tax_amount`
-
-### GST Treatment Cascade
-
-Contact-level `gst_treatment` → auto-applied to new Sales Orders and Invoices. But:
-- If contact is updated AFTER invoice creation, the invoice retains old treatment
-- Self-healing workflow needed (see main SKILL.md → Self-Healing Invoice Automation)
-
-### E-Invoice from Zoho
-
-If turnover exceeds Rs.5 crore (any FY since 2017-18):
-- E-invoicing is mandatory for B2B supplies and exports
-- Zoho Books pushes invoices to IRP (Invoice Registration Portal)
-- IRN (Invoice Reference Number) is generated and QR code embedded
-- This happens via Zoho Books side of the integration
-
-### GSTR Filing from Zoho
-
-GST returns are prepared via Zoho Books (not Zoho Inventory directly):
-- **GSTR-1:** Auto-populated from invoice data (B2B, B2C, exports)
-- **GSTR-3B:** Summary return with tax liability and ITC
-- **GSTR-2B:** Auto-drafted by GSTN from supplier data (for ITC matching)
-
-The data flows: Zoho Inventory transactions → Zoho Books → GST Reports → GST Portal
+- GST specifics → `gst-india.md`
+- Clearing accounts (Razorpay, Amazon, COD) → `clearing-accounts.md`
+- SO Cycle automation → `sales-order-cycle.md`
+- E-commerce journey → `ecommerce-workflows.md`
+- Per-module API field reference → module files (e.g., `invoices.md`, `bills.md`)

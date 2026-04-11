@@ -1,242 +1,134 @@
-# E-Commerce & Multi-Channel Workflows
+# E-commerce and Multi-channel Workflows
 
-## Shopify Integration
+Zoho Inventory has native integrations with Shopify, Amazon, eBay, Etsy, WooCommerce, and a few others. This file covers the operational patterns and gotchas that show up repeatedly on real orgs.
 
-### Setup
+## The one rule that fixes most problems
 
-1. Go to **Integrations → eCommerce → Shopify** in Zoho Inventory
-2. Authenticate with your Shopify store URL
-3. Configure sync preferences
+**Zoho Inventory is the system of record for stock and fulfillment. Never edit orders in the storefront after they've synced to Zoho.**
 
-### Sync Settings
+Editing in Shopify/Amazon after sync means:
+- The new SO lines don't come back to Zoho.
+- Stock decrements on the storefront but Zoho's `stock_on_hand` is untouched.
+- Reconciliation breaks — Zoho's Sales by Item report and Shopify's orders don't match.
 
-| Setting | Options | Recommendation |
-|---------|---------|----------------|
-| Order sync preference | Confirmed only / Confirmed + Fulfilled | Confirmed only (handle fulfillment in Zoho) |
-| Sync frequency | Real-time / Scheduled | Real-time for active stores |
-| Location mapping | Shopify Locations → Zoho Warehouses | Map to actual dispatch warehouse |
-| Stock sync direction | Zoho→Shopify / Bidirectional | Zoho→Shopify (Zoho as source of truth) |
-| Payment mapping | Payment method → Deposit account | Map to Razorpay Clearing or gateway-specific clearing |
+Enforce it operationally: once an order is in Zoho, all edits happen there.
 
-### Order Flow
+## Shopify
 
-```
-Shopify Order Placed
-    ↓
-Zoho Inventory: Sales Order Created (auto-synced)
-    ↓
-SO Cycle Automation fires:
-    ├── Invoice auto-created
-    ├── Payment auto-recorded to Razorpay Clearing
-    ├── Package auto-created
-    └── Invoice marked as Sent
-    ↓
-Warehouse team picks, packs, ships from Zoho
-    ↓
-Shipment created in Zoho → tracking syncs back to Shopify
-    ↓
-Razorpay settles → Bank deposit → Transfer from Razorpay Clearing
-```
+### Sync behaviour
 
-### Shopify-Specific SO Cycle Rule
+| Object | Shopify → Zoho | Zoho → Shopify |
+|--------|----------------|----------------|
+| Orders (new) | ✓ as Sales Orders | — |
+| Orders (edits) | Not automatic | — |
+| Products | ✓ as Items | ✓ (if configured bidirectional) |
+| Stock levels | On initial import | ✓ on every stock change |
+| Fulfillment status | — | ✓ (when SO/Package/Shipment is marked) |
+| Customer | ✓ as Contact | ✓ (new contacts only; edits don't push) |
+| Refunds | ✓ as Sales Returns / Credit Notes | — |
 
-Go to **Settings → Preferences → Sales Orders → Sales Order Cycle**
+### Key settings
 
-Create a rule with:
-- **Trigger channel:** Shopify (your store name, e.g., "Shopify-fix-coffee")
-- **Auto-create Invoice:** Yes
-- **Auto-mark as Sent:** Yes
-- **Auto-record Payment:** Yes
-- **Deposit to:** Razorpay Clearing (or your Shopify payment gateway clearing account)
-- **Auto-create Package:** Yes (if you fulfill from Zoho)
+- **Warehouse mapping:** Map each Shopify Location to a Zoho Location. Unmapped locations fall back to your Primary Location — surprising and usually wrong.
+- **Order-status filter:** Choose between "Confirmed orders only" vs "All orders including drafts". Recommend "Confirmed only" — abandoned-cart drafts shouldn't clutter your SO list.
+- **Sync frequency:** Real-time via webhook (preferred) or 15-minute polling fallback.
+- **Payment mapping:** Map each Shopify payment method → Zoho deposit account (usually a clearing account).
 
-### Common Issues
+### Shopify-specific gotchas
 
-1. **Order edits in Shopify not reflecting in Zoho:** Zoho syncs the order once. Post-sync edits in Shopify don't cascade. Solution: Make all edits in Zoho after initial sync.
+1. **Shopify Tax ≠ Zoho Tax.** Shopify computes tax on its side; Zoho re-computes from the Item's `tax_id`. On India edition, if your Item has IGST 18% but the Shopify order was calculated as CGST+SGST (or vice versa), you get a ₹0.01 rounding mismatch on every order. Fix: set `tax_specification: intra` or `inter` on the Item, and let Zoho auto-pick the right tax by `place_of_supply`.
+2. **GSTIN not in Shopify.** Shopify doesn't have a GSTIN field; common workarounds put it in `note_attributes` or a custom checkout field. Your SO Cycle / custom functions must extract it — see `sales-order-cycle.md`.
+3. **Fulfillment status drift.** If you cancel a package in Zoho, the Shopify fulfillment isn't auto-unfulfilled. Either re-trigger the Shopify API manually or cancel on both sides.
+4. **Multi-currency stores.** Multi-currency Shopify pushes orders in the shopper's currency. Your Zoho org needs `currency_id` on each SO matching; Zoho picks the exchange rate from `/settings/currencies` at the time of import.
 
-2. **Warehouse mapping defaults:** If not configured, orders default to "Primary Warehouse" or "Head Office." Set mapping explicitly under the Shopify integration settings.
+## Amazon
 
-3. **Duplicate orders:** Can occur if sync frequency is too aggressive or manual re-syncs overlap. Use the "Sync Status" log to verify.
+### Sync behaviour
 
-4. **Stock count discrepancy:** Shopify shows combined stock across all Zoho warehouses by default. Configure which warehouse stock levels should push to Shopify.
+| Object | Direction | Notes |
+|--------|-----------|-------|
+| Orders | Amazon → Zoho (SO) | Amazon pulls on a configured interval |
+| Inventory | Zoho → Amazon | Updates Amazon seller inventory on stock changes |
+| Fulfillment | Zoho → Amazon | Confirms shipment via Amazon API |
+| Returns | Amazon → Zoho (Sales Return) | Via settlement reports |
+| Fees | Amazon → Zoho (Expense) | Via settlement reports |
 
-## Amazon Seller Integration
+### Settlement cycle (this is the tricky part)
 
-### Setup
+Amazon pays you **bi-weekly** and deducts fees **before** payout. The settlement report shows:
 
-1. Go to **Integrations → eCommerce → Amazon** in Zoho Inventory
-2. Connect your Amazon Seller Central account
-3. Configure marketplace-specific settings
+- Gross sales (per order)
+- Referral fees, FBA fees, storage fees, etc.
+- Refunds
+- Net payout amount
 
-### Order Flow
+Pattern:
 
-```
-Amazon Order Placed
-    ↓
-Zoho Inventory: Sales Order Created (auto-synced)
-    ↓
-SO Cycle Automation fires (SEPARATE rule from Shopify):
-    ├── Invoice auto-created
-    ├── Payment auto-recorded to Amazon Clearing
-    └── Package auto-created
-    ↓
-Fulfillment (FBA or self-ship)
-    ↓
-Amazon Settlement Report (bi-weekly):
-    ├── Calculate total fees (referral, FBA, ads, refunds)
-    ├── Create Expense in Zoho Books: "Amazon Seller Fees"
-    ├── Paid through: Amazon Clearing
-    └── Net payout = Gross sales - Fees
-    ↓
-Amazon deposits net payout to bank
-    ↓
-Bank feed: Categorize as Transfer from Amazon Clearing → zeros out
-```
+1. Throughout the 2 weeks: Each order → SO → Invoice → Payment to `Amazon Clearing` at gross price.
+2. Settlement day: Expense for the fees → paid through `Amazon Clearing`.
+3. Settlement day: Transfer from `Amazon Clearing` → Bank for the net payout.
 
-### Amazon-Specific SO Cycle Rule
+After settlement, `Amazon Clearing` should net to zero. If it doesn't, cross-check against Amazon Seller Central's "Date Range Report".
 
-Create a SEPARATE rule for Amazon:
-- **Trigger channel:** Amazon IN (your Amazon account identifier, e.g., "Amazon IN-A21TJRUUN4KGV")
-- **Deposit to:** Amazon Clearing (NOT Razorpay Clearing)
+### Amazon-specific gotchas
 
-### Amazon Clearing Account Setup
+1. **Separate SO Cycle rule from Shopify.** Shopify and Amazon need DIFFERENT clearing accounts (`Razorpay Clearing` vs `Amazon Clearing`). Don't reuse one SO Cycle rule for both.
+2. **Amazon Returns ≠ Shopify Returns.** Amazon pushes returns as already-refunded; Zoho creates a Sales Return + Credit Note automatically. Shopify usually needs manual reconciliation.
+3. **FBA vs FBM.** If you use Fulfillment-by-Amazon (FBA), Zoho should NOT mark shipments — Amazon handles that. Configure the Amazon integration to skip fulfillment sync for FBA orders.
+4. **GSTIN mapping.** Amazon India's "Seller GSTIN" setting lets the customer's invoice be raised by Amazon directly (Invoice-by-Amazon). If enabled, Zoho receives the order as `gst_treatment: consumer` because Amazon handles the B2B invoice. Check your Amazon Seller Central setting for "Generate tax invoice automatically".
 
-1. **Amazon Clearing** — Account Type: Payment Clearing
-2. **Amazon Seller Fees** — Account Type: Expense
+## eBay, Etsy, WooCommerce
 
-### Settlement Reconciliation
+Same pattern as Shopify. Key differences:
 
-Amazon settlements include complex deductions:
-- Referral fees (% of sale price)
-- FBA fees (pick, pack, ship charges)
-- Storage fees
-- Advertising charges
-- Refund amounts
-- Service fees
+- **eBay:** Uses `order_id` format differently; tax treatment is always B2C. Returns flow is manual.
+- **Etsy:** Tax handling depends on VAT jurisdictions; Etsy-Ireland orders carry VAT that Etsy collects and remits, so your Zoho invoice should NOT re-charge VAT. Configure the Etsy integration to treat Etsy as the tax collector.
+- **WooCommerce:** Self-hosted, so the plugin version matters. Older plugins don't push `po_number` or custom fields.
 
-**Recommended tools for automation:**
-- **A2X** or **LinkMyBooks** — auto-ingest Amazon settlement reports and post balanced journal entries to Zoho Books
-- Manual method: Download settlement CSV, calculate total fees, create single expense entry
+## Multi-channel stock strategy
 
-### Multiple Amazon Marketplaces
+When one product sells through 3+ channels, stock-out avoidance is the hard problem:
 
-If selling on Amazon IN + Amazon US + Amazon UK:
-- Create separate clearing accounts for each (Amazon IN Clearing, Amazon US Clearing, etc.)
-- Create separate SO cycle rules per marketplace
-- Use different expense accounts if fee structures differ significantly
+### Option 1 — Single source of truth (recommended)
 
-## eBay Integration
+Zoho is the master. All channels poll Zoho for `stock_on_hand`. This means a race condition where two channels sell the last unit simultaneously, but it's rare if you buffer-lock.
 
-### Setup
+**Buffer-lock:** Set Item `available_stock` reporting to `stock_on_hand - safety_buffer` (e.g., 2 units). If the true stock is 5, Zoho reports 3 to Shopify and Amazon. When the buffer is exhausted, you're out for 2 orders before you're "really" out — time to replenish.
 
-Similar pattern to Amazon:
-1. Connect via **Integrations → eCommerce → eBay**
-2. Create eBay Clearing account (Payment Clearing type)
-3. Create eBay Seller Fees account (Expense type)
-4. Set up dedicated SO Cycle rule
+### Option 2 — Channel allocation
 
-### Key Differences
+Pre-allocate stock per channel: 60% to Shopify, 30% to Amazon, 10% to wholesale. Use Locations to partition:
 
-- eBay uses Managed Payments (eBay holds funds)
-- Payouts are periodic (daily/weekly based on seller tier)
-- eBay deducts fees at source before payout
+- Zoho Location "Shopify-reserved" (virtual) — holds the 60%.
+- Zoho Location "Amazon-reserved" (virtual) — holds the 30%.
+- Physical movement is all at the real warehouse; Location is just a partition.
 
-## WooCommerce Integration
+More complex, but makes oversell impossible per channel.
 
-### Setup
+### Option 3 — Race to the finish
 
-1. Go to **Integrations → eCommerce → WooCommerce**
-2. Provide WooCommerce store URL and API keys
-3. Map WooCommerce payment methods to clearing accounts
+Let everyone sell. Accept that some orders will be oversold and manually contact customers to apologise / refund. Works for low-volume niche products; doesn't scale.
 
-### Flow
+## API cheat sheet for channel integrations
 
-Same pattern as Shopify:
-- Orders sync → SO created → SO Cycle fires
-- Payment recorded to appropriate clearing account
-- Settlement reconciled via bank feed
+When building a custom channel integration (marketplace without native Zoho support):
 
-## Etsy Integration
+| Step | Endpoint |
+|------|----------|
+| Receive order from marketplace | Your webhook |
+| Create or find Contact | `POST /contacts` or `GET /contacts?email=…` |
+| Create Sales Order | `POST /salesorders` with `is_drop_shipment: false`, channel tag in `reference_number` |
+| Confirm SO | `POST /salesorders/{id}/status/confirmed` — this triggers SO Cycle |
+| Poll for fulfillment state | `GET /salesorders/{id}` → read `shipped_status` and `invoiced_status` |
+| Push tracking back to marketplace | When `shipped_status == shipped`, read the Shipment Order's `tracking_number` and hand it to the marketplace's fulfillment API |
+| Handle refund | `POST /salesreturns` + `POST /creditnotes` |
 
-### Setup
+Use `reference_number` to tag orders by channel (e.g., `SHOPIFY-1234`, `AMZ-407-5523456-1234567`) so you can filter by channel in reports.
 
-1. Connect via **Integrations → eCommerce → Etsy**
-2. Create Etsy Clearing account
-3. Create Etsy Seller Fees account
-4. Configure SO Cycle rule
+## Cross-references
 
-## Multi-Channel Best Practices
-
-### Inventory Sync
-
-| Scenario | Recommendation |
-|----------|----------------|
-| Sell on Shopify + Amazon | Zoho as single source of truth for stock levels |
-| Overselling risk | Set safety stock buffer or use reorder points |
-| Multi-warehouse | Map each marketplace to appropriate warehouse |
-| Listing updates | Update item details in Zoho, sync to channels |
-
-### Clearing Account Architecture
-
-```
-Razorpay Clearing ── Shopify payments
-Amazon Clearing   ── Amazon payments
-eBay Clearing     ── eBay managed payments
-WooCommerce Clearing ── WooCommerce payments (PayPal, Stripe, etc.)
-                        ↓
-                   Bank Account (actual deposits)
-```
-
-Each channel's clearing account should independently zero out when settlements hit the bank.
-
-### SO Cycle Rules Summary
-
-| Channel | Deposit Account | Notes |
-|---------|----------------|-------|
-| Shopify-fix-coffee | Razorpay Clearing | Auto-create invoice + payment |
-| Amazon IN-{ID} | Amazon Clearing | Separate from Shopify |
-| eBay-{ID} | eBay Clearing | If selling on eBay |
-| WooCommerce-{ID} | WooCommerce Clearing | If applicable |
-
-### GST Considerations for Multi-Channel
-
-- **Shopify orders:** GST treatment inherited from contact. Use self-healing automation to fix Consumer → Business GST.
-- **Amazon orders:** Amazon provides GSTIN via order data for B2B purchases. Ensure mapping.
-- **Marketplace TCS:** Amazon/Flipkart deduct 1% TCS on net taxable supplies. This shows in GSTR-2B and is claimable.
-- **E-commerce seller must register for GST** regardless of turnover threshold (Section 24(ix) CGST Act).
-
-## Shipping Integrations
-
-### Shiprocket
-
-Zoho Inventory integrates with Shiprocket for:
-- Label generation
-- Courier rate comparison
-- AWB assignment
-- Tracking updates
-
-**Setup:** Integrate via Zoho Inventory → Settings → Integrations → Shipping
-
-**Wallet handling:** Shiprocket wallet recharges (via Bigfoot Retail) should be recorded as:
-- Option A: Prepaid asset ("Shiprocket Wallet" Other Current Asset) — then expense as consumed
-- Option B: Direct expense ("Shiprocket Charges") — simpler, suitable for most small businesses
-- Set up a bank rule: All BIGFOOT RETAIL transactions → auto-categorize as Shiprocket Charges
-
-### Other Shipping Carriers
-
-| Carrier | Integration | Features |
-|---------|-------------|----------|
-| FedEx | Native | Labels, rates, tracking |
-| UPS | Native | Labels, rates, tracking |
-| USPS | Native | Labels, tracking |
-| Easyship | Native | Multi-carrier comparison |
-| DHL | Via Easyship | International shipping |
-
-### E-Way Bill from Zoho Inventory
-
-For India edition, e-way bills can be generated directly from:
-- Sales Orders
-- Invoices
-- Delivery Challans
-
-Required when taxable value > Rs.50,000 for interstate movement of goods.
+- SO Cycle automation (the race condition) → `sales-order-cycle.md`
+- Clearing accounts → `clearing-accounts.md`
+- Accounting flows → `accounting-flows.md`
+- India GST handling → `gst-india.md`
+- Sales Orders API → `sales-orders.md`
