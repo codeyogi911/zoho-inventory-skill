@@ -62,7 +62,12 @@ If the user's request requires making real API calls (not just explaining):
 
 1. **Check for credentials.** Look for `client_id`, `client_secret`, `refresh_token`, `organization_id`, and `data_center` in memory, env vars, or any config the user has shared.
 2. **If credentials are missing → run the Self Client flow.** Load `references/authentication.md` and walk the user through steps 1-6 interactively. Ask them which data center they're on before sending any URL.
-3. **If credentials exist → refresh the access token.** Use the Refresh Token grant described in `authentication.md`. Access tokens last 1 hour; refresh before every session or when you get a 401.
+3. **If credentials exist → reuse the cached access token.** Access tokens last **1 hour**. Obtain one at the start of a conversation and reuse it for all subsequent API calls in that conversation. Only refresh the token when:
+   - You don't have one yet (first call of the conversation).
+   - The API returns **HTTP 401** (token expired) — refresh once, then retry the request once.
+   - More than ~55 minutes have passed since the last refresh.
+   
+   **Do NOT refresh the token before every API request.** Use the Refresh Token grant in `authentication.md` only when one of the above conditions is met.
 4. **Never guess credentials, never log secrets, never show the full `refresh_token` in output.** Redact tokens in any error message you show the user.
 
 ### 3. Answer the question
@@ -165,7 +170,13 @@ Always check `references/gst-india.md` for India-edition operations. The headlin
 - **Dates:** `YYYY-MM-DD` for plain dates; ISO 8601 (`YYYY-MM-DDThh:mm:ssTZD`) for timestamps.
 - **Currency amounts:** always in the transaction's currency; `bcy_*` fields on line items give the base-currency equivalent.
 - **IDs:** all Zoho IDs are long strings (15-20 digits). Treat them as opaque strings — never parse or compare numerically.
-- **Request body:** either `JSONString` as a form parameter (legacy) or raw JSON with `Content-Type: application/json`. Both work on write endpoints.
+- **Request body:** either `JSONString` as a form parameter (legacy) or raw JSON with `Content-Type: application/json`. Both work on most write endpoints — **except** those that require a parent-ID parameter (see next point). For those endpoints, use `JSONString` form encoding so you can pass the parent ID as a separate form/query parameter.
+- **Parent-ID parameters (critical):** the following endpoints require a parent document ID as a **separate form or query parameter**, NOT inside the JSONString/JSON body — putting it inside the body causes error 29010 or a silent failure:
+  - `POST /salesreturns` → `salesorder_id` (form param)
+  - `POST /packages` → `salesorder_id` (query param)
+  - `POST /shipmentorders` → `salesorder_id`, `package_ids` (query params)
+  - `POST /purchasereceives` → `purchaseorder_id` (query param)
+  Always check the module's reference file — fields marked "Required (query)" or "Required (form param)" go outside the JSON. See `references/errors-and-rate-limits.md` for the full list.
 
 ## Before acting
 

@@ -30,6 +30,21 @@ curl -X POST "https://www.zohoapis.{dc}/inventory/v1/items?organization_id={org}
 
 Modern clients that send `Content-Type: application/json` with a raw JSON body also work on most endpoints. Use `JSONString` when an endpoint rejects raw JSON or when the docs' sample curl uses it.
 
+### Parent-ID form parameters (important)
+
+Several endpoints require a **parent document ID as a separate form/query parameter**, outside the `JSONString`. Do NOT put these IDs inside the JSON body — the API will reject the request or silently ignore the field.
+
+Known endpoints with this pattern:
+
+| Endpoint | Separate parameter | Format |
+|----------|-------------------|--------|
+| `POST /salesreturns` | `salesorder_id` | form param: `-d "salesorder_id=..."` |
+| `POST /packages` | `salesorder_id` | query param: `?salesorder_id=...` |
+| `POST /shipmentorders` | `salesorder_id`, `package_ids` | query params: `?salesorder_id=...&package_ids=...` |
+| `POST /purchasereceives` | `purchaseorder_id` | query param: `?purchaseorder_id=...` |
+
+**Rule of thumb:** when a module's field table marks an ID as "Required (query)" or "Required (form param)", pass it outside the JSONString. Check the individual reference file for each module.
+
 ## Response envelope
 
 Every response is JSON-shaped as:
@@ -102,6 +117,7 @@ Zoho returns a numeric `code` field in every JSON response. The docs do not publ
 | 44 | Per-minute rate limit exceeded (HTTP 429) |
 | 45 | Daily API limit exceeded (HTTP 429) |
 | 1070 | Concurrent request limit exceeded (HTTP 429) |
+| 29010 | "Either checkout ID or salesorder ID is required" — **misleading**. Actually means a required parent-ID (e.g. `salesorder_id`) was placed inside the JSON body instead of as a separate form/query parameter. See the "Parent-ID form parameters" section above. |
 
 Errors outside this small set are returned by Zoho but not catalogued in the public docs. Your client should log `code + message` verbatim and retry idempotent reads on 5xx.
 

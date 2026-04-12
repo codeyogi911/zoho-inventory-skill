@@ -32,7 +32,7 @@ A Sales Return (RMA) records a customer's request to return goods. The return li
 | `salesreturn_id` | string | server-set | Unique ID |
 | `salesreturn_number` | string |  | RMA number (auto-generated) |
 | `date` | string (YYYY-MM-DD) | **Required** | |
-| `salesorder_id` | string | **Required** | Parent SO |
+| `salesorder_id` | string | **Required (form param, not inside JSONString)** | Parent SO |
 | `salesorder_number` | string | read-only | |
 | `customer_id` | string | read-only | Inherited from SO |
 | `customer_name` | string | read-only | |
@@ -87,6 +87,47 @@ A Sales Return (RMA) records a customer's request to return goods. The return li
 | `quantity_to_receive` | double | **Required** | Qty being received in this receipt |
 | `warehouse_id` | string |  | Target warehouse (legacy) |
 | `location_id` | string |  | Target location |
+
+## Example: Create a sales return from a sales order
+
+**Step 1 — Get the sales order line items** so you have the `salesorder_item_id` values:
+
+```
+GET /salesorders/{salesorder_id}?organization_id={org_id}
+```
+
+From the response, each `line_items[]` entry contains a `line_item_id` — this is the value you pass as `salesorder_item_id` on the sales return.
+
+**Step 2 — Create the sales return:**
+
+`salesorder_id` is a **top-level form parameter** — it goes outside the JSONString, not inside it. This is the same pattern used by packages and shipment orders.
+
+```
+POST /salesreturns?organization_id={org_id}
+
+# Using JSONString form encoding (recommended):
+curl -X POST "https://www.zohoapis.{dc}/inventory/v1/salesreturns?organization_id={org_id}" \
+  -H "Authorization: Zoho-oauthtoken {access_token}" \
+  -d "salesorder_id=4815000000044001" \
+  --data-urlencode 'JSONString={
+    "date": "2026-04-12",
+    "reason": "Customer received wrong variant",
+    "line_items": [
+      {
+        "item_id": "4815000000030049",
+        "salesorder_item_id": "4815000000044003",
+        "quantity": 2
+      }
+    ]
+  }'
+```
+
+**Key points:**
+- **`salesorder_id` is a separate form parameter**, NOT inside the JSONString. Putting it inside the JSON body will fail silently or return an error.
+- `salesorder_item_id` + `item_id` (per line item) are required **inside** the JSONString.
+- `salesorder_item_id` is the `line_item_id` from the parent sales order — you must fetch the SO first to get these IDs.
+- `customer_id` is inherited from the sales order; do not pass it.
+- Optionally set `location_id` (top-level or per line) to specify the return warehouse.
 
 ## List query parameters
 
